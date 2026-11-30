@@ -45,7 +45,7 @@ module:
 nodes:
   - id: mujoco
     path: ../dora-openarm-mujoco
-    args: "--scene demo --keyframe home --enable-collision --ctrl --viewer --render --debug-frames"
+    args: "--xml ../openarm_mujoco/v1/openarm_bimanual.xml --keyframe home --viewer --render --camera-head-right front_camera --debug-frames --origin-frame arm_origin --origin-frame-type site"
     inputs:
       move_position_right: quittable-controls/position_right
       move_position_left: quittable-controls/position_left

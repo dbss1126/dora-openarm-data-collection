@@ -38,6 +38,7 @@ module:
 nodes:
   - id: webxr
     path: ../dora-openarm-webxr
+    args: "--gripper-mode parallel --pose-timeout 0.25"
     env:
       TLS_CERTIFICATE_FILE: "nodes/dora-openarm-webxr/example/server.crt"
       TLS_KEY_FILE: "nodes/dora-openarm-webxr/example/server.key"
@@ -77,6 +78,14 @@ nodes:
       --mode bimanual --tick-hz 250
       --max-iters 5 --damping 0.1
       --posture-cost 0 --lm-damping 0.01 --limit-velocity
+      --xml ../openarm_mujoco/v1/openarm_bimanual.xml
+      --frame-right right_ee_control_point
+      --frame-left left_ee_control_point
+      --frame-type-right site
+      --frame-type-left site
+      --origin-frame arm_origin
+      --origin-frame-type site
+      --keyframe home
     inputs:
       target_right: webxr/pose_right
       target_left: webxr/pose_left
