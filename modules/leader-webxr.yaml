@@ -21,6 +21,10 @@ module:
     - tick
     - camera_head_left
     - camera_head_right
+    - arm_state_right
+    - arm_state_left
+    - arm_status_right
+    - arm_status_left
   outputs:
     - follower_position_right
     - follower_position_left
@@ -86,11 +90,15 @@ nodes:
       --origin-frame arm_origin
       --origin-frame-type site
       --keyframe home
+    env:
+      ROBOT: "${ROBOT:-dummy}"
     inputs:
+      arm_state_right: _mod/arm_state_right
+      arm_state_left: _mod/arm_state_left
+      arm_status_right: _mod/arm_status_right
+      arm_status_left: _mod/arm_status_left
       target_right: webxr/pose_right
       target_left: webxr/pose_left
-      trigger_right: webxr/trigger_right
-      trigger_left: webxr/trigger_left
     outputs:
       - position_right
       - position_left

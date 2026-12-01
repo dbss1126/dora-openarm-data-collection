@@ -675,7 +675,10 @@ def _publish_poses(state):
         state.latest_frame = None
     response = state.latest_frame or {}
     reference = response.get("pose_reference")
-    metadata = {"timestamp": time.time_ns()}
+    metadata = {
+        "timestamp": time.time_ns(),
+        "tracking_timestamp_ns": int(state.received_at * 1e9),
+    }
     for side, smoother in state.smoothers.items():
         pose = response.get(f"pose_{side}")
         trigger = response.get(f"trigger_{side}")

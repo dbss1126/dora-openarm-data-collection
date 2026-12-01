@@ -66,3 +66,58 @@ In host PC, run
 ```bash
 LEADER=webxr ROBOT=mujoco scripts/dora-envsubst run dataflow.yaml --uv
 ```
+
+## OpenArm V1 hardware development
+
+The V1 hardware module uses Classical CAN at 1 Mbps with the motors' existing
+`POS_VEL` mode. The right arm is on `can0` and the left arm is on `can1`.
+The module uses the existing WebXR/V1 IK pipeline and no camera devices.
+
+The V1 profile in `modules/openarm-v1-driver.yaml` is configured for this
+supplier-calibrated unit. The joint limits come from the V1 bimanual MJCF. This unit
+uses its existing supplier V1 motor zeros with zero additional software offset.
+The owner confirmed the official V1 demo works. The gripper conversion uses
+measured encoder endpoints and a linear fit. The eighth target and its feedback
+position are finger travel in meters. Its reported torque is motor-side
+telemetry. Firmware position/velocity loop gains are retained. The commissioning profile caps arm target slew at 0.15 rad/s
+and gripper target slew at 3 mm/s per finger. These limits were checked
+with simulated feedback and still need a controlled hardware trial.
+
+Launching the V1 dataflow keeps both arms stopped. The local UI's **Start Arm**
+button requests torque enable for both arms. Before enabling, the driver checks
+that all motors respond in `POS_VEL` and report a valid starting pose. After
+startup or a tracking gap, release and squeeze that hand's trigger to align.
+Alignment anchors the controller to the measured arm pose and sends no movement
+command. Subsequent controller motion is applied relative to that anchor. The
+gripper starts following the trigger after it is released. The driver retains
+the joint limits and rate caps, and the IK keeps the target close to current
+feedback. A hand with stale tracking receives no new position targets. The
+controller can continue holding its last target, so use the physical emergency
+stop for unexpected motion.
+
+The V1-only Python dependencies load from `.v1-deps`. The modified Enactic
+components are vendored in this repository. Build the CAN and driver packages
+from their directories using the same Python ABI as the project environment,
+a C++ compiler, and CLI11 development headers. With the project virtual
+environment activated:
+
+```bash
+v1_wheels=$(mktemp -d)
+uv build --wheel --out-dir "$v1_wheels" lib/openarm_can/python
+uv pip install --target .v1-deps --no-deps "$v1_wheels"/openarm_can-*.whl ./lib/openarm_driver
+LEADER=webxr ROBOT=v1 scripts/dora-envsubst validate dataflow.yaml
+```
+
+### Commissioning status
+
+- Verified with simulated feedback: startup checks, command limits, and
+  tracking-loss re-alignment.
+- Confirmed by the operator on the physical robot: emergency-stop power cut,
+  manual **Start Arm** and **Pause Arm**, and small-motion Quest tests on both
+  arms using measured-pose alignment. Exiting the Quest session moved the
+  aligned right arm back to `STARTED` while it held its position.
+- Simultaneous small-motion WebXR teleop passed on the physical robot. The
+  operator confirmed both arms followed together. The UI showed both arms
+  `ALIGNED` during the run and `STOPPED` after pausing.
+- The logs show separate startup refusals for missing POS_VEL readback and a
+  left-arm pose outside the configured range.

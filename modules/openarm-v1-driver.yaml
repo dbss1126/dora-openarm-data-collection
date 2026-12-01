@@ -1,0 +1,60 @@
+# OpenArm V1 Classical CAN hardware profile.
+# Joint limits are model-coordinate bounds from the V1 bimanual MJCF.
+# Joint offsets are motor angle minus model angle for J1–J7, in radians.
+# J4 reference observations with torque disabled. At full flexion, motor
+# readings were 2.456130 rad right and 2.459945 rad left. The model's upper
+# limit is 2.443461 rad on each side. Arms-down readings were 0.023079 rad
+# right and -0.002861 rad left. Arms-down was an approximate pose.
+# Gripper endpoints are [closed, open] in motor radians. The dataflow
+# coordinate is finger travel in meters. Uses the supplier's existing
+# calibration and the operator-confirmed physical E-stop.
+v1_posvel:
+  calibration_verified: true
+  # Initial commissioning caps, in motor rad/s. Verify on hardware.
+  motor_speed_rad_s: [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.20]
+  # Provisional linear conversion from encoder readings at 0 and 100 mm jaw gap.
+  # The model opens each finger by up to 44 mm, corresponding to 88 mm jaw gap.
+  # At approximately 50 mm jaw gap, motor readings were -1.474212 rad right
+  # and -1.524949 rad left. The endpoint fit predicts 50.5 mm and 52.2 mm.
+  gripper_motor_rad:
+    right_arm: [-0.017739, -2.55662612]
+    left_arm: [-0.017357, -2.55993748]
+joint_limits:
+  right_arm:
+  - [-1.396263, 3.490659]
+  - [-0.17453267320510335, 3.3161253267948965]
+  - [-1.570796, 1.570796]
+  - [0.0, 2.443461]
+  - [-1.570796, 1.570796]
+  - [-0.785398, 0.785398]
+  - [-1.570796, 1.570796]
+  - [0.0, 0.044]
+  left_arm:
+  - [-3.490659, 1.3962629999999998]
+  - [-3.3161253267948965, 0.17453267320510335]
+  - [-1.570796, 1.570796]
+  - [0.0, 2.443461]
+  - [-1.570796, 1.570796]
+  - [-0.785398, 0.785398]
+  - [-1.570796, 1.570796]
+  - [0.0, 0.044]
+# Use the supplier's existing V1 motor zeros as the model zero reference.
+# The owner reports a successful official V1 demo. No V2 J5 correction applies.
+joint_offsets:
+  right_arm: [0, 0, 0, 0, 0, 0, 0, 0]
+  left_arm: [0, 0, 0, 0, 0, 0, 0, 0]
+# Reject large target jumps, in rad for J1–J7 and m for finger travel.
+joint_delta_position_limits: [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.045]
+# Limit target slew in rad/s for J1–J7 and m/s for finger travel.
+joint_velocity_limits: [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.003]
+can_interface:
+  right_arm: can0
+  left_arm: can1
+motor_config:
+  types: [DM8009, DM8009, DM4340, DM4340, DM4310, DM4310, DM4310, DM4310]
+  send_ids: [1, 2, 3, 4, 5, 6, 7, 8]
+  recv_ids: [17, 18, 19, 20, 21, 22, 23, 24]
+start:
+  moves: []
+stop:
+  moves: []

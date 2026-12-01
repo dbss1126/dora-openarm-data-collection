@@ -20,3 +20,6 @@
 /MUJOCO_LOG.TXT
 *.txt
 *.envsubst.yaml
+
+# Optional V1 hardware node dependencies built from local source
+.v1-deps/
