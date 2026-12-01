@@ -28,6 +28,13 @@ import numpy as np
 
 TRACKING_TIMEOUT_NS = 250_000_000
 V1_MIN_COMMAND_PERIOD_NS = 10_000_000
+V1_HOME_TIMEOUT_S = 30.0
+V1_HOME_CORRIDOR_RAD = 0.15
+V1_ZERO_CORRIDOR_RAD = np.deg2rad(15.0)
+V1_STARTUP_PEER_TIMEOUT_NS = 150_000_000
+V1_STARTUP_PEER_WAIT_S = 2.0
+V1_HOME_LEAD = np.array([0.04, 0.04, 0.04, np.deg2rad(5.0), 0.04, 0.04, 0.04, 0.006])
+V1_HOME_TOLERANCE = np.array([np.deg2rad(1.0)] * 7 + [0.001])
 
 
 def tracking_is_fresh(timestamp, now_ns):
@@ -38,9 +45,15 @@ class ArmStatus(str, enum.Enum):
     """Arm control states."""
 
     STOPPED = "stopped"
+    ZEROING = "zeroing"
+    ZEROED = "zeroed"
+    HOMING = "homing"
     STARTED = "started"
     ALIGNED = "aligned"
     FAULTED = "faulted"
+
+
+V1_STARTUP_STATES = (ArmStatus.ZEROING, ArmStatus.ZEROED, ArmStatus.HOMING)
 
 
 @dataclasses.dataclass
@@ -49,6 +62,88 @@ class AlignState:
 
     align_target: np.ndarray = None
     step_limit: float = 0.001
+
+
+def _v1_pose_summary(position):
+    joints = ", ".join(
+        f"J{i}={value:+.2f}°"
+        for i, value in enumerate(np.rad2deg(position[:7]), start=1)
+    )
+    return f"{joints}, finger={position[7] * 1000:+.3f} mm"
+
+
+def advance_v1_home(arm, measured, home, elapsed_s, *, zeroing=False, check_path=None):
+    """Advance one checked step toward the zero or the home pose."""
+    if measured.shape != (8,) or not np.all(np.isfinite(measured)):
+        raise RuntimeError("Invalid V1 homing feedback")
+    goal = np.r_[np.zeros(7), arm.last_command[7]] if zeroing else home
+    error = goal - measured
+    if elapsed_s >= V1_HOME_TIMEOUT_S:
+        phase = "zero" if zeroing else "home"
+        raise RuntimeError(
+            f"Timed out moving to the V1 {phase} pose (target minus encoder: "
+            f"{_v1_pose_summary(error)}; last commanded: "
+            f"{_v1_pose_summary(arm.last_command)})"
+        )
+    if (
+        np.any(np.abs(np.delete(error[:7], 3)) > (
+            V1_ZERO_CORRIDOR_RAD if zeroing else V1_HOME_CORRIDOR_RAD
+        ))
+        or measured[3] > home[3] + V1_HOME_CORRIDOR_RAD
+    ):
+        raise RuntimeError(
+            f"V1 homing requires a clear, near-neutral arm pose "
+            f"(encoder: {_v1_pose_summary(measured)})"
+        )
+    target = measured + np.clip(error, -V1_HOME_LEAD, V1_HOME_LEAD)
+    if check_path is not None:
+        check_path(measured, target)
+    if not arm.send_position(target, homing=True):
+        reason = arm.safety_stop_reason or "V1 homing command rejected"
+        raise RuntimeError(f"{reason} (last measured: {_v1_pose_summary(measured)})")
+    return bool(np.all(np.abs(error) <= V1_HOME_TOLERANCE))
+
+
+class V1StartupContactCheck:
+    """Check startup command segments against the bimanual MJCF."""
+
+    def __init__(self, xml, side):
+        import mujoco
+
+        self.mujoco = mujoco
+        self.model = mujoco.MjModel.from_xml_path(xml)
+        self.data = mujoco.MjData(self.model)
+        self.side = side
+        self.peer = "left" if side == "right" else "right"
+        names = [f"joint{i}" for i in range(1, 8)] + ["finger_joint1", "finger_joint2"]
+        self.indices = {
+            arm: [self.model.joint(f"openarm_{arm}_{name}").qposadr.item() for name in names]
+            for arm in (self.side, self.peer)
+        }
+        # The two fingers of each gripper can touch at its closed position.
+        self.jaw_contacts = {
+            frozenset(
+                self.model.geom(f"openarm_{arm}_{jaw}_finger_collision").id
+                for jaw in ("left", "right")
+            )
+            for arm in (self.side, self.peer)
+        }
+
+    def check(self, measured, target, peer_position):
+        """Reject a path segment whose sampled poses have a model contact."""
+        self.data.qpos[:] = self.model.qpos0
+        self.data.qpos[self.indices[self.peer]] = np.r_[peer_position, peer_position[-1]]
+        distance = np.abs(target - measured)
+        steps = max(1, int(np.ceil(max(distance[:7].max() / 0.01, distance[7] / 0.001))))
+        for position in np.linspace(measured, target, steps + 1):
+            self.data.qpos[self.indices[self.side]] = np.r_[position, position[-1]]
+            self.mujoco.mj_fwdPosition(self.model, self.data)
+            for contact in self.data.contact:
+                if frozenset((contact.geom1, contact.geom2)) in self.jaw_contacts:
+                    continue
+                first = self.model.geom(contact.geom1).name
+                second = self.model.geom(contact.geom2).name
+                raise RuntimeError(f"V1 startup path has a model contact ({first}, {second})")
 
 
 def _align(arm, state, new_position, name, threshold, trigger=None):
@@ -287,6 +382,22 @@ def main():
         not parallel or not args.align or args.start_on_startup or not args.stop
     ):
         parser.error("V1 requires manual start, parallel-gripper alignment and stop on exit")
+    home = None
+    contact_check = None
+    if v1_profile is not None and "home_position" in v1_profile:
+        home = np.asarray(v1_profile["home_position"], dtype=float)
+        limits = config.get_joint_limits(name)
+        if (
+            home.shape != (8,)
+            or not np.all(np.isfinite(home))
+            or np.any((home < limits[:, 0]) | (home > limits[:, 1]))
+        ):
+            parser.error("V1 home_position must contain eight in-limit values")
+        if xml := v1_profile.get("startup_mjcf"):
+            try:
+                contact_check = V1StartupContactCheck(xml, args.side)
+            except (ImportError, OSError, ValueError) as exc:
+                parser.error(f"invalid V1 startup MJCF: {exc}")
     align_threshold = args.align_threshold
     arm = None
     start_epoch = 0
@@ -304,7 +415,13 @@ def main():
             )
             if driver.start() is not False:
                 return driver
-            print(f"{name}: start rejected: {driver.safety_stop_reason}", flush=True)
+            reason = driver.safety_stop_reason
+            if parallel and reason in (
+                "Measured starting pose is outside V1 joint limits",
+                "Enabled pose is outside V1 joint limits",
+            ):
+                reason = f"{reason} (encoder: {_v1_pose_summary(driver.latest_state['qpos'])})"
+            print(f"{name}: start rejected: {reason}", flush=True)
             if not parallel:
                 driver.stop()
         except (RuntimeError, ValueError) as exc:
@@ -318,8 +435,13 @@ def main():
     align_state = AlignState(step_limit=args.align_delta_limit) if args.align else None
     tracking_timestamp = None
     last_move_ns = 0
+    home_started_at = None
+    peer_sample = None
+    peer_seen = False
     node.send_output("status", pa.array([status]), output_metadata())
     for event in node:
+        if event["type"] == "STOP":
+            break
         if event["type"] != "INPUT":
             continue
 
@@ -339,7 +461,13 @@ def main():
                     if args.align
                     else None
                 )
+                home_started_at = None
                 status = ArmStatus.STARTED if arm is not None else ArmStatus.STOPPED
+                if arm is not None and home is not None:
+                    home_started_at = time.monotonic()
+                    peer_sample = None
+                    peer_seen = False
+                    status = ArmStatus.ZEROING
                 node.send_output(
                     "status", pa.array([status]), output_metadata(event["metadata"])
                 )
@@ -354,6 +482,22 @@ def main():
                     arm.stop()
                     arm = None  # Drop the instance to free resources
                 align_state = None
+        elif event_id == "peer_state" and contact_check is not None:
+            value = event["value"]
+            position = extract_values(value, "qpos")
+            observation = event["metadata"].get("observation_timestamp")
+            motor_status = value.field("motor_status")[0].as_py()
+            peer_sample = None
+            if (
+                type(observation) is int
+                and position.shape == (8,)
+                and np.all(np.isfinite(position))
+                and motor_status == ["ENABLED"] * 8
+            ):
+                peer_sample = position, observation, event["metadata"].get("arm_status")
+                peer_seen = True
+        elif arm is None:
+            continue
         elif event_id == "tracking_tick":
             if parallel and tracking_timestamp is not None and not tracking_is_fresh(
                 tracking_timestamp, time.perf_counter_ns()
@@ -363,8 +507,6 @@ def main():
                     status = ArmStatus.STARTED
                     node.send_output("status", pa.array([status]), output_metadata())
         elif event_id == "request_position":
-            if status is ArmStatus.STOPPED:
-                continue
             current_position = arm.fetch_position(
                 refresh=args.refresh_every_request,
             )
@@ -378,17 +520,56 @@ def main():
                 metadata,
             )
         elif event_id == "request_state":
-            if status is ArmStatus.STOPPED:
-                continue
             state = arm.fetch_state(refresh=args.refresh_every_request)
             health = arm.get_health()
             snapshot_timestamp = time.time_ns()
             metadata = output_metadata(event["metadata"])
             metadata.pop("timestamp", None)
             metadata["observation_timestamp"] = snapshot_timestamp
+            if contact_check is not None:
+                metadata["arm_status"] = status.value
             node.send_output("state", build_state_output(state, health), metadata)
+            if status in V1_STARTUP_STATES:
+                phase = status
+                elapsed = time.monotonic() - home_started_at
+                try:
+                    check_path = None
+                    if contact_check is not None:
+                        if peer_sample is None or not (
+                            0 <= time.time_ns() - peer_sample[1] <= V1_STARTUP_PEER_TIMEOUT_NS
+                        ):
+                            if peer_seen or elapsed >= V1_STARTUP_PEER_WAIT_S:
+                                raise RuntimeError("Timed out waiting for fresh peer-arm feedback")
+                            continue
+                        peer_position = peer_sample[0]
+
+                        def check_path(measured, target):
+                            contact_check.check(measured, target, peer_position)
+
+                    if advance_v1_home(
+                        arm, state["qpos"], home, elapsed,
+                        zeroing=phase is not ArmStatus.HOMING,
+                        check_path=check_path,
+                    ):
+                        if phase is ArmStatus.HOMING:
+                            status = ArmStatus.STARTED
+                        elif contact_check is None or peer_sample[2] in (
+                            "zeroed", "homing", "started",
+                        ):
+                            status = ArmStatus.HOMING
+                        else:
+                            status = ArmStatus.ZEROED
+                        if status is not phase:
+                            home_started_at = time.monotonic()
+                            node.send_output("status", pa.array([status]), output_metadata())
+                except RuntimeError as exc:
+                    print(f"{name}: {phase.value} failed: {exc}", flush=True)
+                    arm.stop()
+                    arm = None
+                    status = ArmStatus.FAULTED
+                    node.send_output("status", pa.array([status]), output_metadata())
         elif event_id == "move_position":
-            if status is ArmStatus.STOPPED:
+            if status is ArmStatus.STOPPED or status in V1_STARTUP_STATES:
                 continue
             if not command_epoch_matches(event["metadata"], start_epoch):
                 print(

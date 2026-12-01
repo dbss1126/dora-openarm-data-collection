@@ -93,6 +93,7 @@ nodes:
     env:
       ROBOT: "${ROBOT:-dummy}"
       IK: "${IK:-mink}"
+      V1_POSE_MAPPING: "${V1_POSE_MAPPING:-absolute}"
     inputs:
       arm_state_right:
         source: _mod/arm_state_right

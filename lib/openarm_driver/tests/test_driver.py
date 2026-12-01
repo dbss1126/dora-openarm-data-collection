@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -771,7 +772,7 @@ class V1CanMock(CanMock):
 
     def __init__(self, interface, enable_fd):
         super().__init__()
-        assert interface == "can0"
+        assert interface in ("can0", "can1")
         assert enable_fd is False
         self.enable_count = 0
         self.disable_count = 0
@@ -824,6 +825,10 @@ def v1_driver(monkeypatch):
         v1_posvel={
             "calibration_verified": True,
             "motor_speed_rad_s": [0.4] * 8,
+            "homing_motor_speed_rad_s": [1.2] * 8,
+            "homing_joint_velocity_limits": [
+                3 * limit for limit in config.get_joint_velocity_limits()
+            ],
             "gripper_motor_rad": {"right_arm": [-1.0, 1.0]},
         },
     )
@@ -859,7 +864,18 @@ def test_v1_uses_measured_pose_and_dispatches_limited_posvel(v1_driver, monkeypa
 
     v1_driver.openarm.motors[0].code = driver_module.oa.MotorError.DISABLED.value
     assert not v1_driver.send_position(targets)
+    assert "J1 reports DISABLED" in v1_driver.safety_stop_reason
     assert len(v1_driver.openarm.batches) == 1
+
+
+def test_v1_safety_stop_reports_stale_axes(v1_driver, monkeypatch):
+    assert v1_driver.start()
+    bus = v1_driver.openarm
+    monkeypatch.setattr(bus.links[4], "is_stale", lambda _: True)
+    monkeypatch.setattr(bus.links[7], "is_stale", lambda _: True)
+    assert not v1_driver.send_position(v1_driver.last_command)
+    assert "J5 stale, gripper stale" in v1_driver.safety_stop_reason
+    assert not bus.batches
 
 
 def test_v1_disables_motors_if_enabled_feedback_is_missing(v1_driver, monkeypatch):
@@ -894,3 +910,92 @@ def test_v1_rejects_missing_mode_readback_before_enabling(v1_driver, monkeypatch
     assert "POS_VEL" in v1_driver.safety_stop_reason
     assert bus.enable_count == 0
     assert not bus.batches
+
+
+@pytest.mark.parametrize("overrun, starts", [(0.00002, True), (0.0002, False)])
+def test_v1_start_accepts_only_tiny_finger_endpoint_rounding(v1_driver, overrun, starts):
+    bus = v1_driver.openarm
+    bus.motors[-1].position = 1.0 + overrun * v1_driver.v1_gripper_rad_per_m
+    assert v1_driver.start() is starts
+    assert bus.enable_count == int(starts)
+    if starts:
+        assert v1_driver.last_command[-1] == 0.044
+        assert v1_driver.latest_state["qpos"][-1] > 0.044
+
+
+def test_v1_start_rejects_an_arm_joint_beyond_its_limit(v1_driver):
+    bus = v1_driver.openarm
+    upper = v1_driver.config.get_joint_limits("right_arm")[0, 1]
+    bus.motors[0].position = upper + v1_driver.joint_offsets[0] + 0.00001
+    assert not v1_driver.start()
+    assert bus.enable_count == 0
+
+
+@pytest.mark.parametrize(
+    "side, joint4_deg, finger_m, starts",
+    [
+        ("right", 0.10, 0.050000, True),
+        ("left", -0.16, 0.049987, True),
+        ("left", -0.30, 0.049987, False),
+        ("right", -0.16, 0.050000, False),
+        ("right", 0.10, 0.050100, False),
+    ],
+)
+def test_v1_recovers_only_calibrated_startup_endpoint_overruns(
+    monkeypatch, side, joint4_deg, finger_m, starts
+):
+    from openarm_driver.config import Config
+
+    profile_path = Path(__file__).resolve().parents[3] / "modules/openarm-v1-driver.yaml"
+    monkeypatch.setattr(driver_module.oa, "OpenArm", V1CanMock)
+    arm = SingleArmDriver(f"{side}_arm", Config(profile_path))
+    bus = arm.openarm
+    bus.motors[3].position = np.deg2rad(joint4_deg)
+    bus.motors[7].position = arm.v1_gripper_closed + finger_m * arm.v1_gripper_rad_per_m
+
+    assert arm.start() is starts
+    assert bus.enable_count == int(starts)
+    if starts:
+        assert arm.latest_state["qpos"][7] == pytest.approx(finger_m)
+        assert arm.last_command[7] == pytest.approx(0.044)
+        assert arm.last_command[3] == pytest.approx(max(0, np.deg2rad(joint4_deg)))
+
+
+@pytest.mark.parametrize("homing, scale", [(False, 1.0), (True, 3.0)])
+def test_v1_homing_scales_command_slew_and_motor_speed(v1_driver, monkeypatch, homing, scale):
+    assert v1_driver.start()
+    before = v1_driver.last_command.copy()
+    target = before.copy()
+    target[0] += 0.2
+    monkeypatch.setattr(driver_module, "time", SimpleNamespace(
+        monotonic=lambda: v1_driver.last_command_time_s + 0.02,
+        time_ns=lambda: 1,
+    ))
+    assert v1_driver.send_position(target, homing=homing)
+    speed_limit = v1_driver.config.get_joint_velocity_limits()[0]
+    assert v1_driver.last_command[0] - before[0] == pytest.approx(speed_limit * 0.02 * scale)
+    assert v1_driver.openarm.batches[-1][0][1] == pytest.approx(0.4 * scale)
+
+
+@pytest.mark.parametrize("homing, speed, finger_speed", [(False, 3.0, 0.20), (True, 0.45, 0.60)])
+def test_v1_profile_keeps_teleop_and_homing_speeds_independent(
+    monkeypatch, homing, speed, finger_speed
+):
+    from openarm_driver.config import Config
+
+    profile_path = Path(__file__).resolve().parents[3] / "modules/openarm-v1-driver.yaml"
+    config = Config(profile_path)
+    monkeypatch.setattr(driver_module.oa, "OpenArm", V1CanMock)
+    arm = SingleArmDriver("right_arm", config)
+    arm.openarm.motors[-1].position = arm.v1_gripper_closed
+    assert arm.start()
+    monkeypatch.setattr(driver_module, "time", SimpleNamespace(
+        monotonic=lambda: arm.last_command_time_s + 0.02,
+        time_ns=lambda: 1,
+    ))
+    target = arm.last_command.copy()
+    target[3] += 0.2
+    assert arm.send_position(target, homing=homing)
+    assert arm.last_command[3] == pytest.approx(speed * 0.02)
+    assert arm.openarm.batches[-1][3][1] == pytest.approx(speed)
+    assert arm.openarm.batches[-1][-1][1] == pytest.approx(finger_speed)

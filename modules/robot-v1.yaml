@@ -50,6 +50,9 @@ nodes:
     env:
       PYTHONPATH: ".v1-deps"
     inputs:
+      peer_state:
+        source: left/state
+        queue_size: 1
       request_state: _mod/camera_tick
       tracking_tick:
         source: _mod/camera_tick
@@ -70,6 +73,9 @@ nodes:
     env:
       PYTHONPATH: ".v1-deps"
     inputs:
+      peer_state:
+        source: right/state
+        queue_size: 1
       request_state: _mod/camera_tick
       tracking_tick:
         source: _mod/camera_tick

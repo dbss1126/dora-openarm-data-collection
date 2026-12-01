@@ -115,21 +115,39 @@ uses its existing supplier V1 motor zeros with zero additional software offset.
 The owner confirmed the official V1 demo works. The gripper conversion uses
 measured encoder endpoints and a linear fit. The eighth target and its feedback
 position are finger travel in meters. Its reported torque is motor-side
-telemetry. Firmware position/velocity loop gains are retained. The commissioning profile caps arm target slew at 0.15 rad/s
-and gripper target slew at 3 mm/s per finger. These limits were checked
-with simulated feedback and still need a controlled hardware trial.
+telemetry. Firmware position/velocity loop gains are retained. The teleop
+profile caps arm target slew and motor speed at 3.0 rad/s, gripper target
+slew at 3 mm/s per finger, and the IK target lead at 1.0 rad per arm joint.
+Edit `modules/openarm-v1-driver.yaml` and restart Dora to change them. The
+lead is set by `v1_posvel.ik_joint_lead_rad`. Set the first seven entries of
+both `v1_posvel.motor_speed_rad_s` and `joint_velocity_limits` to change the
+arm speed. Homing has its own motor speed and slew settings. The driver's
+0.25 rad command-jump check can still reject a large target. The raised
+teleop caps still need a controlled hardware trial.
 
 Launching the V1 dataflow keeps both arms stopped. The local UI's **Start Arm**
-button requests torque enable for both arms. Before enabling, the driver checks
-that all motors respond in `POS_VEL` and report a valid starting pose. After
-startup or a tracking gap, release and squeeze that hand's trigger to align.
-Alignment anchors the controller to the measured arm pose and sends no movement
-command. Subsequent controller motion is applied relative to that anchor. The
-gripper starts following the trigger after it is released. The driver retains
-the joint limits and rate caps, and the IK keeps the target close to current
-feedback. A hand with stale tracking receives no new position targets. The
-controller can continue holding its last target, so use the physical emergency
-stop for unexpected motion.
+button enables both arms and shows **ZEROING** while all seven joints move
+toward their existing 0° references. The grippers hold their opening within the
+commanded range. A fully open gripper at 50 mm per finger returns to 44 mm.
+Both arms must reach zero within 1° before either begins **HOMING**. Homing
+moves J4 to the MuJoCo `home` keyframe's 90° angle and opens each finger to
+44 mm. **Pause Arm** interrupts either phase.
+Start within the configured startup feedback limits with the work envelope clear. Startup
+uses feedback from both arms and checks each commanded segment for contacts in
+the V1 model. Zeroing accepts up to 15° on the joints other than J4. These
+startup moves use the existing encoder calibration.
+Homing is capped at 0.45 rad/s for arm joints and 9 mm/s per finger. The driver
+checks feedback and keeps the commissioning joint limits. An arm that fails to
+reach home within 30 seconds reports **FAULTED**.
+
+Once both arms show **STARTED**, bring the hand controllers near the robot's
+starting end-effector poses, then release and squeeze the triggers to align.
+On the next tracked frame, the physical V1 follows the same absolute WebXR
+targets as MuJoCo. The grippers start following the triggers after release.
+Use `V1_POSE_MAPPING=relative` to use measured-pose-relative tracking.
+After a tracking gap the affected hand must re-align. The robot can continue
+holding its last target, so use the physical emergency stop for unexpected
+motion.
 
 The V1-only Python dependencies load from `.v1-deps`. The modified Enactic
 components are vendored in this repository. Build the CAN and driver packages

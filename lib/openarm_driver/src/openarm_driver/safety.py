@@ -141,7 +141,7 @@ class JointVelocityChecker(Checker):
             raise ValueError("Joint positions must contain only finite values.")
 
         delta = positions - previous
-        max_delta = self.velocity_limits * dt_s
+        max_delta = self.velocity_limits * dt_s * kwargs.get("velocity_scale", 1.0)
         limited_positions = previous + np.clip(delta, -max_delta, max_delta)
         violations = np.abs(delta) > max_delta
         if np.any(violations):

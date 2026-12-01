@@ -34,6 +34,7 @@ from .safety import (
 logger = logging.getLogger(__name__)
 
 MAX_COMMAND_DT_S = 0.04
+V1_FINGER_START_TOLERANCE_M = 0.00005
 SAFETY_STOP_WARNING_INTERVAL_S = 2.0
 
 # How long an axis may go without a reply before it is reported as silent.
@@ -239,12 +240,18 @@ class SingleArmDriver:
         if not hasattr(oa.ArmComponent, "set_host_control_mode_all"):
             raise RuntimeError("V1 hardware profile requires the local CAN bindings")
         self.v1_motor_speed = np.asarray(profile["motor_speed_rad_s"], dtype=float)
+        self.v1_homing_motor_speed = np.asarray(
+            profile.get("homing_motor_speed_rad_s", self.v1_motor_speed), dtype=float
+        )
         reference = profile["gripper_motor_rad"][self.arm_side]
         closed, opened = np.asarray(reference, dtype=float)
         limits = self.config.get_joint_limits(self.arm_side)
         offsets = np.asarray(self.config.get_joint_offsets(self.arm_side), dtype=float)
         delta = np.asarray(self.config.get_joint_delta_position_limits(), dtype=float)
         velocity = np.asarray(self.config.get_joint_velocity_limits(), dtype=float)
+        homing_velocity = np.asarray(
+            profile.get("homing_joint_velocity_limits", velocity), dtype=float
+        )
         if (
             limits.shape != (8, 2)
             or not np.all(np.isfinite(limits))
@@ -255,15 +262,18 @@ class SingleArmDriver:
                 bound.shape != (8,)
                 or not np.all(np.isfinite(bound))
                 or np.any(bound <= 0.0)
-                for bound in (delta, velocity)
+                for bound in (delta, velocity, homing_velocity)
             )
         ):
             raise ValueError("Invalid V1 joint limits, offsets, or rate limits")
         finger_range = limits[-1]
         if (
-            self.v1_motor_speed.shape != (8,)
-            or not np.all(np.isfinite(self.v1_motor_speed))
-            or np.any(self.v1_motor_speed <= 0.0)
+            any(
+                speed.shape != (8,)
+                or not np.all(np.isfinite(speed))
+                or np.any(speed <= 0.0)
+                for speed in (self.v1_motor_speed, self.v1_homing_motor_speed)
+            )
             or not np.all(np.isfinite((closed, opened)))
             or opened == closed
             or finger_range[0] != 0.0
@@ -273,19 +283,41 @@ class SingleArmDriver:
             or self.config.get_stop_config()["moves"]
         ):
             raise ValueError("Invalid V1 speed, gripper calibration, or preset motion")
+        startup_finger_max = float(profile.get("startup_finger_max_m", finger_range[1]))
+        startup_j4_min = float(
+            profile.get("startup_j4_min_rad", {}).get(self.arm_side, limits[3, 0])
+        )
+        if (
+            not np.all(np.isfinite([startup_finger_max, startup_j4_min]))
+            or startup_finger_max < finger_range[1]
+            or startup_j4_min > limits[3, 0]
+        ):
+            raise ValueError("Invalid V1 startup feedback limits")
+        self.v1_startup_limits = limits.copy()
+        self.v1_startup_limits[3, 0] = startup_j4_min
+        self.v1_startup_limits[7] = [
+            finger_range[0] - V1_FINGER_START_TOLERANCE_M,
+            startup_finger_max + V1_FINGER_START_TOLERANCE_M,
+        ]
         self.v1_gripper_closed = closed
         self.v1_gripper_rad_per_m = (opened - closed) / finger_range[1]
+        self.v1_homing_speed_scale = homing_velocity / velocity
 
     def _v1_feedback_valid(self, expected_status):
+        return self._v1_feedback_problem(expected_status) is None
+
+    def _v1_feedback_problem(self, expected_status):
+        if not self.openarm.is_link_running():
+            return f"{self.can_interface} is down"
         collection = self.openarm.get_arm()
-        return (
-            self.openarm.is_link_running()
-            and all(
-                not collection.get_link_stats(i).is_stale(AXIS_STALE_TIMEOUT_S)
-                and motor.get_error_code() == expected_status
-                for i, motor in enumerate(collection.get_motors())
-            )
-        )
+        faults = []
+        for i, motor in enumerate(collection.get_motors()):
+            label = f"J{i + 1}" if i < 7 else "gripper"
+            if collection.get_link_stats(i).is_stale(AXIS_STALE_TIMEOUT_S):
+                faults.append(f"{label} stale")
+            elif (code := motor.get_error_code()) != expected_status:
+                faults.append(f"{label} reports {oa.motor_error_to_string(code)}")
+        return ", ".join(faults) or None
 
     def _v1_refresh_start_state(self, expected_status):
         collection = self.openarm.get_arm()
@@ -329,11 +361,8 @@ class SingleArmDriver:
         if not self._v1_refresh_start_state(oa.MotorError.DISABLED.value):
             self._safety_stop_reason = "Missing or invalid disabled motor feedback"
             return False
-        qpos = self.latest_state["qpos"]
         limits = self.config.get_joint_limits(self.arm_side)
-        if not np.all(np.isfinite(qpos)) or np.any(
-            (qpos < limits[:, 0]) | (qpos > limits[:, 1])
-        ):
+        if self._v1_start_position(limits) is None:
             self._safety_stop_reason = "Measured starting pose is outside V1 joint limits"
             return False
         try:
@@ -341,12 +370,11 @@ class SingleArmDriver:
             if not self._v1_refresh_start_state(oa.MotorError.ENABLED.value):
                 self._safety_stop_reason = "Missing or invalid enabled motor feedback"
                 return False
-            self.last_command = self.latest_state["qpos"].copy()
-            if not np.all(np.isfinite(self.last_command)) or np.any(
-                (self.last_command < limits[:, 0]) | (self.last_command > limits[:, 1])
-            ):
+            position = self._v1_start_position(limits)
+            if position is None:
                 self._safety_stop_reason = "Enabled pose is outside V1 joint limits"
                 return False
+            self.last_command = position
             self.last_command_time_s = time.monotonic()
             self.last_command_dispatch_timestamp_ns = None
             self.started = True
@@ -354,6 +382,17 @@ class SingleArmDriver:
         finally:
             if not self.started:
                 self.openarm.disable_all()
+
+    def _v1_start_position(self, limits):
+        qpos = self.latest_state["qpos"]
+        if (
+            not np.all(np.isfinite(qpos))
+            or np.any(qpos < self.v1_startup_limits[:, 0])
+            or np.any(qpos > self.v1_startup_limits[:, 1])
+        ):
+            return None
+        # Only seed commands within the narrower MJCF limits during recovery.
+        return np.clip(qpos, limits[:, 0], limits[:, 1])
 
     @property
     def safety_stop_reason(self) -> str | None:
@@ -620,8 +659,11 @@ class SingleArmDriver:
         """Fetch the rotor temperature for each motor."""
         return self.fetch_state(refresh=refresh)["trotor"]
 
-    def send_position(self, position: ArrayLike) -> bool:
+    def send_position(self, position: ArrayLike, *, homing: bool = False) -> bool:
         """Dispatch a checked position target and report whether it was sent."""
+        if homing and self.v1_posvel is None:
+            raise ValueError("Homing speed is only configured for V1")
+        velocity_scale = self.v1_homing_speed_scale if homing else 1.0
         command_time_s = time.monotonic()
         if self._safety_stop_reason is not None:
             self._warn_safety_stop(command_time_s)
@@ -629,8 +671,9 @@ class SingleArmDriver:
         if self.v1_posvel is not None:
             if not self.started:
                 return False
-            if not self._v1_feedback_valid(oa.MotorError.ENABLED.value):
-                self._safety_stop_reason = "Missing or invalid motor feedback"
+            problem = self._v1_feedback_problem(oa.MotorError.ENABLED.value)
+            if problem:
+                self._safety_stop_reason = f"Missing or invalid motor feedback ({problem})"
                 self._warn_safety_stop(command_time_s)
                 return False
 
@@ -640,6 +683,7 @@ class SingleArmDriver:
             position,
             driver=self,
             dt_s=dt_s,
+            velocity_scale=velocity_scale,
         )
         if not checked_result.is_safe:
             if checked_result.force_stop:
@@ -658,7 +702,11 @@ class SingleArmDriver:
             )
             params = [
                 oa.PosVelParam(q, speed)
-                for q, speed in zip(motor_targets, self.v1_motor_speed, strict=True)
+                for q, speed in zip(
+                    motor_targets,
+                    self.v1_homing_motor_speed if homing else self.v1_motor_speed,
+                    strict=True,
+                )
             ]
             dispatch_timestamp_ns = time.time_ns()
             arm.posvel_control_all(params)

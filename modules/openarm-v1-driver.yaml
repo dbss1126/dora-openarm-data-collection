@@ -10,8 +10,19 @@
 # calibration and the operator-confirmed physical E-stop.
 v1_posvel:
   calibration_verified: true
-  # Initial commissioning caps, in motor rad/s. Verify on hardware.
-  motor_speed_rad_s: [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.20]
+  startup_mjcf: ../openarm_mujoco/v1/openarm_bimanual.xml
+  # Startup feedback envelope for the verified 100 mm jaw gap and left arms-down reading.
+  startup_finger_max_m: 0.050
+  startup_j4_min_rad:
+    left_arm: -0.004363323
+  # The V1 bimanual MJCF's home keyframe in driver joint order, then finger travel.
+  home_position: [0, 0, 0, 1.570796, 0, 0, 0, 0.044]
+  ik_joint_lead_rad: 1.0
+  # Teleop POS_VEL speed caps in motor rad/s, including the gripper motor.
+  motor_speed_rad_s: [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 0.20]
+  homing_motor_speed_rad_s: [0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.60]
+  # Homing slew limits in rad/s for arm joints and m/s for finger travel.
+  homing_joint_velocity_limits: [0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.009]
   # Provisional linear conversion from encoder readings at 0 and 100 mm jaw gap.
   # The model opens each finger by up to 44 mm, corresponding to 88 mm jaw gap.
   # At approximately 50 mm jaw gap, motor readings were -1.474212 rad right
@@ -46,7 +57,7 @@ joint_offsets:
 # Reject large target jumps, in rad for J1–J7 and m for finger travel.
 joint_delta_position_limits: [0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.045]
 # Limit target slew in rad/s for J1–J7 and m/s for finger travel.
-joint_velocity_limits: [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.003]
+joint_velocity_limits: [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 0.003]
 can_interface:
   right_arm: can0
   left_arm: can1

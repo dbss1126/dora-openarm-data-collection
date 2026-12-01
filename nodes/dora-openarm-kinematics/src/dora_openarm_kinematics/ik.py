@@ -35,12 +35,14 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import os
 import time
 
 import dora
 import numpy as np
 import pyarrow as pa
+import yaml
 
 from openarm_control import (
     Kinematics,
@@ -64,6 +66,15 @@ def extract_values(value: pa.Array, key: str) -> np.ndarray:
     if pa.types.is_struct(value.type):
         value = value.field(key)[0].values
     return np.array(value, dtype=np.float32)
+
+
+def read_v1_joint_lead(config: Path) -> float:
+    """Read the hardware IK lead cap from the V1 driver profile."""
+    profile = yaml.safe_load(config.read_text())["v1_posvel"]
+    lead = float(profile.get("ik_joint_lead_rad", 0.05))
+    if not np.isfinite(lead) or lead <= 0:
+        raise ValueError("ik_joint_lead_rad must be finite and positive")
+    return lead
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -140,6 +151,10 @@ def main() -> None:
         "--ik-backend", choices=("mink", "pyroki"),
         help="IK backend (defaults to the IK environment variable or mink)",
     )
+    parser.add_argument(
+        "--v1-driver-config", type=Path, default=Path("modules/openarm-v1-driver.yaml"),
+        help="V1 hardware profile containing the IK joint lead cap",
+    )
     args = parser.parse_args()
     args.ik_backend = args.ik_backend or os.environ.get("IK", "mink")
     if args.ik_backend not in ("mink", "pyroki"):
@@ -157,6 +172,14 @@ def main() -> None:
     if robot == "v1":
         from .relative_ik import run_relative_ik
 
+        mapping = os.environ.get("V1_POSE_MAPPING", "absolute")
+        if mapping not in ("absolute", "relative"):
+            parser.error("V1_POSE_MAPPING must be absolute or relative")
+        args.absolute_targets = mapping == "absolute"
+        try:
+            args.joint_lead_rad = read_v1_joint_lead(args.v1_driver_config)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
+            parser.error(f"invalid V1 driver profile {args.v1_driver_config}: {exc}")
         run_relative_ik(args)
     elif args.ik_backend == "pyroki":
         from .relative_ik import run_mujoco_pyroki

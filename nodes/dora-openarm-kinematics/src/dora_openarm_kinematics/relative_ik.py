@@ -18,7 +18,7 @@ TRACKING_TIMEOUT_NS = 250_000_000
 FEEDBACK_TIMEOUT_NS = 150_000_000
 SOLVE_HZ = 50
 SOLVE_PERIOD_NS = 1_000_000_000 // SOLVE_HZ
-MAX_JOINT_LEAD_RAD = 0.05
+DEFAULT_JOINT_LEAD_RAD = 0.05
 CLOSED_TRIGGER_M = 0.0044
 
 
@@ -42,6 +42,9 @@ class RelativeArm:
     def __init__(self, args: Namespace, side: str):
         args = Namespace(**vars(args))
         args.mode = side
+        self.absolute_targets = getattr(args, "absolute_targets", False)
+        self.joint_lead_rad = getattr(args, "joint_lead_rad", DEFAULT_JOINT_LEAD_RAD)
+        # The solver's integration step must match the hardware command cadence.
         args.tick_hz = SOLVE_HZ
         setup = setup_from_args(args)
         self.pyroki = None
@@ -117,29 +120,32 @@ class RelativeArm:
             "start_epoch": self.epoch,
         }
         if self.status == "started":
-            if self.hand_anchor is None:
+            if self.anchor_joints is None:
                 if pose[-1] > CLOSED_TRIGGER_M:
                     self.trigger_released = True
                     return None
                 if not self.trigger_released:
                     return None
                 self.anchor_joints = measured.copy()
-                self.hand_anchor = pose[:7].copy()
-                self.robot_anchor = self.kinematics.fk(self.side, measured).copy()
+                if not self.absolute_targets:
+                    self.hand_anchor = pose[:7].copy()
+                    self.robot_anchor = self.kinematics.fk(self.side, measured).copy()
             metadata["relative_anchor"] = True
             return self.anchor_joints, metadata
 
-        if self.status != "aligned" or self.hand_anchor is None:
+        if self.status != "aligned" or self.anchor_joints is None:
             return None
 
-        target = self.robot_anchor.copy()
-        target[:3] += pose[:3] - self.hand_anchor[:3]
-        rotation = _rotation(pose) @ _rotation(self.hand_anchor).inverse()
-        target[3:7] = (rotation @ _rotation(self.robot_anchor)).wxyz
+        target = pose[:7]
+        if not self.absolute_targets:
+            target = self.robot_anchor.copy()
+            target[:3] += pose[:3] - self.hand_anchor[:3]
+            rotation = _rotation(pose) @ _rotation(self.hand_anchor).inverse()
+            target[3:7] = (rotation @ _rotation(self.robot_anchor)).wxyz
         self.gripper_enabled |= pose[-1] > CLOSED_TRIGGER_M
         grip = pose[-1] if self.gripper_enabled else self.anchor_joints[-1]
         if self.pyroki is not None:
-            joints = self.pyroki.solve(target, measured[:7], max_lead=MAX_JOINT_LEAD_RAD)
+            joints = self.pyroki.solve(target, measured[:7], max_lead=self.joint_lead_rad)
             return None if joints is None else (np.append(joints, grip), metadata)
 
         self.seed[self.side] = measured
@@ -153,7 +159,7 @@ class RelativeArm:
         # Bound the command's lead over feedback even when the controller
         # requests a distant pose and the real motor is speed-limited.
         joints[:7] = measured[:7] + np.clip(
-            joints[:7] - measured[:7], -MAX_JOINT_LEAD_RAD, MAX_JOINT_LEAD_RAD
+            joints[:7] - measured[:7], -self.joint_lead_rad, self.joint_lead_rad
         )
         return joints, metadata
 
@@ -178,7 +184,9 @@ def run_relative_ik(args: Namespace) -> None:
                 metadata.get("start_epoch"),
                 metadata.get("observation_timestamp"),
             )
-        elif source == "target":
+        elif source == "target" and not any(
+            a.status in ("zeroing", "zeroed", "homing") for a in arms.values()
+        ):
             command = arm.process(
                 extract_values(event["value"], "pose"),
                 metadata.get("tracking_timestamp_ns"),
@@ -239,7 +247,7 @@ def run_mujoco_pyroki(args: Namespace) -> None:
             continue
         last_tracking[side] = tracking
         last_solve[side] = now
-        joints = arms[side].solve(pose[:7], measured[:7], max_lead=MAX_JOINT_LEAD_RAD)
+        joints = arms[side].solve(pose[:7], measured[:7], max_lead=DEFAULT_JOINT_LEAD_RAD)
         if joints is not None:
             node.send_output(
                 f"position_{side}",
