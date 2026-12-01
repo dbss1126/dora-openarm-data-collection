@@ -67,7 +67,43 @@ In host PC, run
 LEADER=webxr ROBOT=mujoco scripts/dora-envsubst run dataflow.yaml --uv
 ```
 
+### Choose an IK backend
+
+The WebXR launch uses Mink by default. To try PyRoki with the V1 MuJoCo model,
+install the optional dependencies and launch with `IK=pyroki`.
+
+```bash
+uv sync --locked --extra pyroki
+source .venv/bin/activate
+LEADER=webxr ROBOT=mujoco IK=pyroki scripts/dora-envsubst run dataflow.yaml --uv
+```
+
+Use `IK=mink` to switch back. For direct node invocation, pass
+`--ik-backend {mink,pyroki}` to `dora-openarm-ik` with the corresponding robot
+environment and model arguments.
+
+PyRoki uses the same V1 control sites and joint limits as MuJoCo. It solves each
+arm independently and favors joint postures close to the latest feedback.
+The parallel gripper still uses the trigger.
+
+Offline replay on the robot PC kept both solvers within the 20 ms IK period.
+Across 181 matched reachable targets, PyRoki's warmed-up two-arm p95 solve time
+was 2.04 ms (Mink 2.24 ms). PyRoki's p95 end-effector error was 0.02 mm and 0.007°.
+The p95 elbow deviation from the joint trajectory used to generate the targets was
+27.9 mm with PyRoki and 30.1 mm with Mink. The replay used each command as the
+next encoder reading. A live Quest trial is still needed to judge teleoperation
+feel and tracking.
+
+Run the offline regression tests after installing the PyRoki extra.
+
+```bash
+python -m unittest discover -s nodes/dora-openarm-kinematics/tests -v
+```
+
 ## OpenArm V1 hardware development
+
+The V1 hardware graph also accepts the IK selector. Complete a Quest trial
+with PyRoki in MuJoCo before selecting it for the physical arms.
 
 The V1 hardware module uses Classical CAN at 1 Mbps with the motors' existing
 `POS_VEL` mode. The right arm is on `can0` and the left arm is on `can1`.

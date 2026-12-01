@@ -64,12 +64,23 @@ nodes:
       - camera_head_right
       - camera_ceiling
       # Not sent by MuJoCo.
-      - arm_state_right
-      - arm_state_left
       - status_right
       - status_left
       - elevation_action
       - elevation_observation
+
+  - id: arm-feedback
+    path: ../dora-echo
+    inputs:
+      arm_state_right:
+        source: mujoco/state_right
+        queue_size: 1
+      arm_state_left:
+        source: mujoco/state_left
+        queue_size: 1
+    outputs:
+      - arm_state_right
+      - arm_state_left
 
   # Closes the inputs from the leader on Quit so that MuJoCo stops even if
   # the leader waits for its cameras, e.g. WebXR.

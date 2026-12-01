@@ -132,15 +132,36 @@ def _run(args: argparse.Namespace) -> None:
 def main() -> None:
     """Inverse kinematics for OpenArm."""
     parser = argparse.ArgumentParser(
-        description="Mink IK dora node – OpenArm end-effector pose → joint angles"
+        description="OpenArm IK Dora node – end-effector pose → joint angles"
     )
     register_common_args(parser)
     register_ik_args(parser)
+    parser.add_argument(
+        "--ik-backend", choices=("mink", "pyroki"),
+        help="IK backend (defaults to the IK environment variable or mink)",
+    )
     args = parser.parse_args()
-    if os.environ.get("ROBOT") == "v1":
+    args.ik_backend = args.ik_backend or os.environ.get("IK", "mink")
+    if args.ik_backend not in ("mink", "pyroki"):
+        parser.error(f"unknown IK backend {args.ik_backend!r}; choose mink or pyroki")
+
+    robot = os.environ.get("ROBOT")
+    if args.ik_backend == "pyroki":
+        if robot not in ("mujoco", "v1"):
+            parser.error("PyRoki requires ROBOT=mujoco or ROBOT=v1 with the V1 model")
+        try:
+            from . import pyroki_ik  # noqa: F401
+        except ImportError as exc:
+            parser.error(f"PyRoki dependencies unavailable ({exc}); run uv sync --extra pyroki")
+
+    if robot == "v1":
         from .relative_ik import run_relative_ik
 
         run_relative_ik(args)
+    elif args.ik_backend == "pyroki":
+        from .relative_ik import run_mujoco_pyroki
+
+        run_mujoco_pyroki(args)
     else:
         _run(args)
 

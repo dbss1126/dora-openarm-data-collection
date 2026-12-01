@@ -1,4 +1,4 @@
-"""Measured-pose controller alignment for OpenArm V1 hardware."""
+"""Feedback-seeded WebXR IK for OpenArm V1."""
 
 from argparse import Namespace
 import time
@@ -26,15 +26,34 @@ def _rotation(pose: np.ndarray):
     return pose_to_se3(pose).rotation()
 
 
+def _fresh(timestamp_ns, now_ns, timeout_ns):
+    return type(timestamp_ns) is int and 0 <= now_ns - timestamp_ns <= timeout_ns
+
+
+def _valid_pose(pose):
+    return (
+        pose.shape == (8,)
+        and np.all(np.isfinite(pose))
+        and np.linalg.norm(pose[3:7]) >= 1e-6
+    )
+
+
 class RelativeArm:
     def __init__(self, args: Namespace, side: str):
         args = Namespace(**vars(args))
         args.mode = side
         args.tick_hz = SOLVE_HZ
-        self.kinematics = Kinematics(setup_from_args(args), ik_params_from_args(args))
+        setup = setup_from_args(args)
+        self.pyroki = None
+        if getattr(args, "ik_backend", "mink") == "pyroki":
+            from .pyroki_ik import PyrokiArm
+
+            self.pyroki = PyrokiArm(setup, side)
+        self.kinematics = Kinematics(
+            setup, ik_params_from_args(args) if self.pyroki is None else None
+        )
         self.side = side
         self.output_slice = slice(0, 8) if side == "right" else slice(8, 16)
-        setup = self.kinematics.setup
         self.seed = {
             key: np.r_[setup.joint_resolver.get_driver(setup.data.qpos, key)[0], 0.0]
             for key in SIDES
@@ -76,12 +95,9 @@ class RelativeArm:
     def process(self, pose, tracking_ns, now_ns, wall_ns):
         if (
             self.feedback is None
-            or not 0 <= wall_ns - self.feedback[1] <= FEEDBACK_TIMEOUT_NS
-            or type(tracking_ns) is not int
-            or not 0 <= now_ns - tracking_ns <= TRACKING_TIMEOUT_NS
-            or pose.shape != (8,)
-            or not np.all(np.isfinite(pose))
-            or np.linalg.norm(pose[3:7]) < 1e-6
+            or not _fresh(self.feedback[1], wall_ns, FEEDBACK_TIMEOUT_NS)
+            or not _fresh(tracking_ns, now_ns, TRACKING_TIMEOUT_NS)
+            or not _valid_pose(pose)
         ):
             return None
         if self.tracking_ns is not None:
@@ -121,12 +137,15 @@ class RelativeArm:
         rotation = _rotation(pose) @ _rotation(self.hand_anchor).inverse()
         target[3:7] = (rotation @ _rotation(self.robot_anchor)).wxyz
         self.gripper_enabled |= pose[-1] > CLOSED_TRIGGER_M
+        grip = pose[-1] if self.gripper_enabled else self.anchor_joints[-1]
+        if self.pyroki is not None:
+            joints = self.pyroki.solve(target, measured[:7], max_lead=MAX_JOINT_LEAD_RAD)
+            return None if joints is None else (np.append(joints, grip), metadata)
+
         self.seed[self.side] = measured
         self.kinematics.sync(np.concatenate([self.seed[side] for side in SIDES]))
         self.kinematics.set_target(self.side, target)
-        self.kinematics.set_gripper(
-            self.side, pose[-1] if self.gripper_enabled else self.anchor_joints[-1]
-        )
+        self.kinematics.set_gripper(self.side, grip)
         result = self.kinematics.solve()
         if result is None:
             return None
@@ -171,3 +190,59 @@ def run_relative_ik(args: Namespace) -> None:
                 node.send_output(
                     f"position_{side}", build_qpos_output(position), parameters
                 )
+
+
+def run_mujoco_pyroki(args: Namespace) -> None:
+    """Drive the simulation from absolute WebXR targets and simulated feedback."""
+    from .pyroki_ik import PyrokiArm
+
+    setup = setup_from_args(args)
+    arms = {side: PyrokiArm(setup, side) for side in setup.sides}
+    feedback = {}
+    last_solve = {}
+    last_tracking = {}
+    node = dora.Node()
+    node.send_output("status", pa.array(["ready"]))
+    for event in node:
+        if event["type"] != "INPUT":
+            continue
+        source, _, side = event["id"].rpartition("_")
+        if side not in arms:
+            continue
+        metadata = event["metadata"]
+        if source == "arm_state":
+            position = extract_values(event["value"], "qpos")
+            observed = metadata.get("observation_timestamp")
+            if (
+                position.shape == (8,)
+                and np.all(np.isfinite(position))
+                and type(observed) is int
+                and (side not in feedback or observed > feedback[side][1])
+            ):
+                feedback[side] = position, observed
+            continue
+        if source != "target" or side not in feedback:
+            continue
+
+        now = time.perf_counter_ns()
+        tracking = metadata.get("tracking_timestamp_ns")
+        measured, observed = feedback[side]
+        if (
+            not _fresh(observed, time.time_ns(), FEEDBACK_TIMEOUT_NS)
+            or not _fresh(tracking, now, TRACKING_TIMEOUT_NS)
+            or tracking <= last_tracking.get(side, -1)
+            or now - last_solve.get(side, -SOLVE_PERIOD_NS) < SOLVE_PERIOD_NS
+        ):
+            continue
+        pose = extract_values(event["value"], "pose")
+        if not _valid_pose(pose):
+            continue
+        last_tracking[side] = tracking
+        last_solve[side] = now
+        joints = arms[side].solve(pose[:7], measured[:7], max_lead=MAX_JOINT_LEAD_RAD)
+        if joints is not None:
+            node.send_output(
+                f"position_{side}",
+                build_qpos_output(np.append(joints, pose[-1])),
+                {"timestamp": time.time_ns(), "tracking_timestamp_ns": tracking},
+            )

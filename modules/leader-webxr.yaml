@@ -92,9 +92,14 @@ nodes:
       --keyframe home
     env:
       ROBOT: "${ROBOT:-dummy}"
+      IK: "${IK:-mink}"
     inputs:
-      arm_state_right: _mod/arm_state_right
-      arm_state_left: _mod/arm_state_left
+      arm_state_right:
+        source: _mod/arm_state_right
+        queue_size: 1
+      arm_state_left:
+        source: _mod/arm_state_left
+        queue_size: 1
       arm_status_right: _mod/arm_status_right
       arm_status_left: _mod/arm_status_left
       target_right: webxr/pose_right
